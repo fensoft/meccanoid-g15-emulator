@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G15 · BLE Test</title>
+<style>
+body{max-width:760px;margin:6vh auto;padding:16px;background:#0c141c;color:#ecf3fa;font:16px system-ui}
+button{border:none;background:#64e7c4;padding:14px 20px;font:bold 16px system-ui;border-radius:10px}
+button:disabled{opacity:.55}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75}p{color:#b6cadd}
+</style>
+<h1>G15 Lab · BLE Test</h1>
+<p>Select the MECCANOID A1B2C3 emulator only. This test opens a session, reads the model and pose, then turns the eyes blue for two seconds. It sends no motor commands.</p>
+<button id="go">Test BLE connection</button><pre id="result" aria-live="polite"></pre>
+<script>
+const go=document.querySelector('#go'), output=document.querySelector('#result');
+function log(text){output.textContent+=text+'\n'}
+function sum(a){return a.slice(0,18).reduce((s,n)=>s+n,0)}
+function hex(a){return Array.from(a,n=>n.toString(16).padStart(2,'0')).join(' ')}
+go.onclick=async()=>{
+  go.disabled=true;output.textContent='';
+  let device,rx,tx,waiter,light=false;
+  async function send(bytes){
+    const a=new Uint8Array(20);
+    a.set(bytes);const checksum=sum(a);a[18]=checksum>>8;a[19]=checksum;
+    log('→ '+hex(a));
+    if(tx.properties.writeWithoutResponse)await tx.writeValueWithoutResponse(a);
+    else await tx.writeValueWithResponse(a);
+  }
+  function incoming(event){
+    const v=event.target.value;
+    const a=new Uint8Array(v.buffer,v.byteOffset,v.byteLength).slice();
+    log('← '+hex(a));
+    if(!waiter)return;
+    if(a.length!==20||sum(a)!==256*a[18]+a[19])waiter.reject(Error('Invalid response'));
+    else if(a[0]===waiter.op)waiter.resolve(a);
+  }
+  async function request(bytes){
+    let timer;
+    const reply=new Promise((resolve,reject)=>{
+      waiter={op:bytes[0],resolve,reject};
+      timer=setTimeout(()=>reject(Error('Request timed out: '+hex(bytes))),5000);
+    });
+    try{return (await Promise.all([reply,send(bytes)]))[0]}
+    finally{clearTimeout(timer);waiter=null}
+  }
+  try{
+    if(!navigator.bluetooth)throw Error('Web Bluetooth is unavailable. Open this page in Chrome or Edge on localhost or over HTTPS.');
+    device=await navigator.bluetooth.requestDevice({filters:[{name:'MECCANOID A1B2C3'}],optionalServices:[0xfff0]});
+    const server=await device.gatt.connect();
+    const service=await server.getPrimaryService(0xfff0);
+    rx=await service.getCharacteristic(0xfff1);tx=await service.getCharacteristic(0xfff2);
+    rx.addEventListener('characteristicvaluechanged',incoming);
+    await rx.startNotifications();
+    const pin=await request([26,1,0,1]);
+    if(pin[1]!==1||pin[2]!==0||pin[3]!==1)throw Error('PIN rejected');
+    if((await request([1]))[1]!==2)throw Error('The device is not a G15');
+    for(const op of [2,3,32,7])await request([op]);
+    const pose=await request([9]);
+    log('G15 · Arm positions: '+pose.slice(2,6).join(', '));
+    await send([17,0,0,0,7]);light=true;
+    await new Promise(resolve=>setTimeout(resolve,2000));
+    await send([17]);light=false;
+    log('OK · Session and reads verified. Check the eye color on the dashboard.');
+  }catch(e){log('Error: '+e.message)}
+  finally{
+    if(light&&device?.gatt.connected)try{await send([17])}catch{}
+    rx?.removeEventListener('characteristicvaluechanged',incoming);
+    if(device?.gatt.connected)device.gatt.disconnect();
+    go.disabled=false;
+  }
+};
+</script></html>
